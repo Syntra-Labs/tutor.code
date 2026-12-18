@@ -25,6 +25,22 @@ ARCH_POLICY_FILE = POLICY_DIR / "architecture.rego"
 JUDGE_POLICY_FILE = POLICY_DIR / "judge.rego"
 
 
+def _is_problem_spec_doc(rel: str) -> bool:
+    """problems/<id>/README.md|spec.md hold the prose statement (source of truth)."""
+    parts = [p for p in rel.split("/") if p not in ("", ".")]
+    return len(parts) == 3 and parts[0] == "problems" and parts[2] in ("README.md", "spec.md")
+
+
+# Curated, example-first authoring guide: kept current by being executable
+# against the real CLI (ARCH-001 allowlist, mirrored in architecture.rego).
+GUIDE_DOCS = {"docs/creating-and-managing-problems.md"}
+
+
+def _is_guide_doc(rel: str) -> bool:
+    parts = [p for p in rel.split("/") if p not in ("", ".")]
+    return "/".join(parts) in GUIDE_DOCS
+
+
 def scan_markdown_prohibitions(repo_root: Path = REPO_ROOT) -> List[Dict[str, str]]:
     """
     Scans the repository for passive Markdown documents, flagging them
@@ -36,14 +52,14 @@ def scan_markdown_prohibitions(repo_root: Path = REPO_ROOT) -> List[Dict[str, st
         if ".git" in p.parts:
             continue
         rel = str(p.relative_to(repo_root))
-        if rel in ("README.md", "./README.md"):
+        if rel in ("README.md", "./README.md") or _is_problem_spec_doc(rel) or _is_guide_doc(rel):
             continue
         if rel == "ROADMAP_MATH_AND_ML.md":
             target = "Convert to GitHub Project Milestone or Structured Schema"
         elif rel.endswith("PROBLEM_MANAGEMENT_SCALING_AUDIT.md"):
             target = "Convert to GitHub Architecture Issue"
         elif "problems/" in rel:
-            target = "Embed 'spec' text directly inside problem.json ('description' field)"
+            target = "Keep prose in README.md/spec.md beside problem.json (typed fields only in JSON)"
         else:
             target = "Convert to structured JSON/Rego policy or GitHub Issue"
 
@@ -111,14 +127,14 @@ def evaluate_policy_native(input_data: Dict[str, Any]) -> Tuple[bool, List[str]]
     # ARCH-001: Zero Markdown Prohibition (permits only root README.md)
     for file in all_files:
         if file.endswith(".md"):
-            if file in ("README.md", "./README.md"):
+            if file in ("README.md", "./README.md") or _is_problem_spec_doc(file) or _is_guide_doc(file):
                 continue
             if file.endswith("ROADMAP_MATH_AND_ML.md"):
                 target = "Convert to GitHub Project Milestone or Structured Schema"
             elif file.endswith("PROBLEM_MANAGEMENT_SCALING_AUDIT.md"):
                 target = "Convert to GitHub Architecture Issue"
             elif "problems/" in file:
-                target = "Embed 'spec' text directly inside problem.json ('description' field)"
+                target = "Keep prose in README.md/spec.md beside problem.json (typed fields only in JSON)"
             else:
                 target = "Convert to structured JSON/Rego policy or GitHub Issue"
             violations.append(

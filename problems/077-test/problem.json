@@ -1,0 +1,26 @@
+{
+  "id": "077-test",
+  "title": "test",
+  "track": "Systems",
+  "category": "Systems",
+  "difficulty": "Medium",
+  "depends_on": [],
+  "tags": [],
+  "colspec": [
+    {
+      "hdr": "Score",
+      "asc": false
+    },
+    {
+      "hdr": "Cycles/Op",
+      "asc": true
+    },
+    {
+      "hdr": "Bytes",
+      "asc": true
+    }
+  ],
+  "languages": [
+    "cpp"
+  ]
+}

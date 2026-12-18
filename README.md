@@ -35,6 +35,18 @@ solution are ordinary files; open them in vim.
 when a local compiler is unavailable. The old in-browser OSC "bridge" mode
 is gone.
 
+## Creating problems
+
+Creation is compiler-style, not a wizard: `tutor new` scaffolds skeleton
+files, you fill in the fields (`README.md` spec, `problem.json` typed
+metadata, C++ stub, harness assertions) in your editor, and
+`tutor validate`/`tutor check` reports missing/incorrect fields as
+diagnostics (`--strict` treats TODO warnings as errors). Problem sets are
+git repos cloned under `~/.local/share/tutor/problem_sets/` — presence is
+visibility, updates are `git pull`.
+
+Worked example-first guide: [docs/creating-and-managing-problems.md](docs/creating-and-managing-problems.md)
+
 ## Layout (CLI core)
 
 ```

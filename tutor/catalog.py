@@ -2,7 +2,7 @@ import json
 from pathlib import Path
 from typing import List, Dict, Any, Optional
 
-from tutor.state import is_solved, get_progress
+from tutor.state import is_solved, get_progress, load_problem_spec
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BUILTIN_PROBLEMS = REPO_ROOT / "problems"
@@ -17,6 +17,9 @@ DEFAULT_COLSPEC = [
 
 def _normalize_meta(meta: Dict[str, Any], prob_dir: Path) -> Dict[str, Any]:
     meta["dir"] = str(prob_dir)
+    # Prose lives in README.md/spec.md; expose it uniformly as meta["spec"]
+    # (legacy embedded spec is the fallback inside load_problem_spec).
+    meta["spec"] = load_problem_spec(prob_dir, meta)
     meta.setdefault("depends_on", [])
     if not meta.get("colspec"):
         meta["colspec"] = DEFAULT_COLSPEC
@@ -34,7 +37,15 @@ class ProblemCatalog:
     """
 
     def __init__(self):
-        self.search_paths = [BUILTIN_PROBLEMS, USER_PROBLEMS]
+        # Presence model: scan builtin/user (unless archived) plus every set
+        # cloned under problem_sets/ (see
+        # tutor.state.visible_problem_set_identifiers).
+        try:
+            from tutor.state import visible_problem_set_paths
+
+            self.search_paths = visible_problem_set_paths()
+        except Exception:
+            self.search_paths = [BUILTIN_PROBLEMS, USER_PROBLEMS]
 
     def _scan_filesystem(self) -> List[Dict[str, Any]]:
         problems = []
@@ -108,6 +119,9 @@ class ProblemCatalog:
         for p in problems:
             pid = p.get("id", "")
             if pid == query:
+                return p
+            # Truncated id as shown in `tutor list` (cut with "...") still resolves.
+            if query.endswith("...") and pid.startswith(query[:-3]):
                 return p
             if pid.startswith(f"{query.zfill(3)}-"):
                 return p

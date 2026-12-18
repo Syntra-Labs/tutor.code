@@ -3,7 +3,7 @@
 Defines the canonical ``problem.json`` schema and generates new problem
 directories from it, so contributors don't hand-craft metadata and drift.
 
-Schema fields (all problems in the repo currently carry these ten keys):
+Schema fields -- typed metadata ONLY (nine keys in problem.json):
 
     id          directory name / unique identifier, e.g. "079-new-problem"
     title       human-readable one-liner
@@ -14,7 +14,11 @@ Schema fields (all problems in the repo currently carry these ten keys):
     tags        free-form keyword list
     colspec     leaderboard column spec: [{"hdr": str, "asc": bool}, ...]
     languages   supported language dirs, e.g. ["cpp"]
-    spec        markdown problem statement shown to the student
+
+The prose problem statement is NOT a JSON field: it lives in README.md
+(or spec.md) beside problem.json and is the source of truth for text.
+A legacy embedded "spec" key is still accepted on read (older/upstream
+problems) but is never written by the scaffolder.
 """
 
 import json
@@ -33,7 +37,7 @@ DEFAULT_COLSPEC = [
     {"hdr": "Bytes", "asc": True},
 ]
 
-_ID_RE = re.compile(r"^[0-9]{3}[a-z]?-[a-z0-9]+(?:-[a-z0-9]+)*$")
+_ID_RE = re.compile(r"^(?:[a-z]{2})?[0-9]{3}[a-z]?-[a-z0-9]+(?:-[a-z0-9]+)*$")
 
 _CPP_STUB_NAME = "solution_stub.hpp"
 
@@ -70,25 +74,42 @@ clean:
 
 
 def next_problem_id(problems_dir: Path = PROBLEMS_DIR) -> str:
-    """Suggest the next numeric problem id prefix (e.g. '079')."""
-    highest = -1
+    """Suggest the next id prefix for ``problems_dir``, preserving its style.
+
+    Builtin sets use bare numbers (``079``); external sets may use a
+    two-letter set prefix (``tt029``). The dominant prefix style in the
+    target directory wins, so numbering is per-set, not global.
+    """
+    best: Dict[str, int] = {}
+    counts: Dict[str, int] = {}
     if problems_dir.exists():
         for d in problems_dir.iterdir():
-            m = re.match(r"^(\d{3})", d.name)
+            m = re.match(r"^([a-z]{2})?(\d{3})", d.name)
             if m:
-                highest = max(highest, int(m.group(1)))
-    return f"{highest + 1:03d}"
+                prefix = m.group(1) or ""
+                counts[prefix] = counts.get(prefix, 0) + 1
+                best[prefix] = max(best.get(prefix, -1), int(m.group(2)))
+    if not counts:
+        return "001"
+    prefix = max(counts, key=lambda p: counts[p])
+    return f"{prefix}{best[prefix] + 1:03d}"
 
 
 def normalize_problem_id(problem_id: str, problems_dir: Path = PROBLEMS_DIR) -> str:
-    """Accept a bare kebab-case slug and auto-prefix the next number.
+    """Accept a bare kebab-case slug and auto-prefix the next id for the set.
 
-    ``lockfree-stack`` -> ``079-lockfree-stack``. Ids that already start with
-    three digits are returned unchanged (after trimming whitespace).
+    ``lockfree-stack`` -> ``079-lockfree-stack`` (builtin) or
+    ``tt029-lockfree-stack`` (a ``tt``-prefixed set). Ids that already carry
+    a prefix (``079-…`` / ``tt023-…``) are returned unchanged.
     """
     pid = problem_id.strip().lower()
-    if re.match(r"^\d{3}", pid):
+    if re.match(r"^(?:[a-z]{2})?\d{3}[a-z]?-", pid):
         return pid
+    if re.fullmatch(r"(?:[a-z]{2})?\d{3}[a-z]?", pid):
+        raise ValueError(
+            f"{problem_id!r} is an id number without a slug; "
+            f"try e.g. '{pid}-my-problem'"
+        )
     slug = re.sub(r"[^a-z0-9]+", "-", pid).strip("-")
     if not slug:
         raise ValueError(f"cannot derive a problem slug from {problem_id!r}")
@@ -99,16 +120,21 @@ def validate_meta(meta: Dict[str, Any]) -> List[str]:
     """Return a list of human-readable schema errors (empty == valid)."""
     errors: List[str] = []
     required = ["id", "title", "track", "category", "difficulty",
-                "depends_on", "tags", "colspec", "languages", "spec"]
+                "depends_on", "tags", "colspec", "languages"]
     for key in required:
         if key not in meta:
             errors.append(f"missing required field: {key!r}")
 
+    for key in ("id", "title", "track", "category", "difficulty"):
+        if key in meta and not str(meta.get(key) or "").strip():
+            errors.append(f"field {key!r} must not be empty")
+
     pid = meta.get("id", "")
     if pid and not _ID_RE.match(pid):
         errors.append(
-            f"id {pid!r} must match NNN[-suffix] (3 digits, optional letter, "
-            "then kebab-case words), e.g. '079-lockfree-stack'"
+            f"id {pid!r} must match [tt]NNN-slug (optional two-letter set "
+            "prefix, 3 digits, optional letter, then kebab-case words), "
+            "e.g. '079-lockfree-stack' or 'tt029-two-sum'"
         )
 
     diff = meta.get("difficulty")
@@ -132,8 +158,9 @@ def validate_meta(meta: Dict[str, Any]) -> List[str]:
         ):
             errors.append('colspec entries must be objects like {"hdr": "Score", "asc": false}')
 
-    if not meta.get("spec", "").strip():
-        errors.append("spec (markdown problem statement) must not be empty")
+    if "spec" in meta and not isinstance(meta["spec"], str):
+        errors.append("legacy 'spec' field, if present, must be a string "
+                      "(prose belongs in README.md; see tutor.state.load_problem_spec)")
 
     return errors
 
@@ -154,6 +181,8 @@ def build_meta(
     difficulty = str(difficulty).title() if difficulty else "Medium"
     if difficulty not in DIFFICULTIES:
         difficulty = "Medium"
+    # NOTE: `spec` is accepted for call-site compatibility but is NOT part
+    # of the typed record -- scaffold_problem writes it to README.md.
     return {
         "id": problem_id,
         "title": title,
@@ -164,7 +193,6 @@ def build_meta(
         "tags": tags or [],
         "colspec": DEFAULT_COLSPEC,
         "languages": languages or ["cpp"],
-        "spec": spec or _default_spec(problem_id, title),
     }
 
 
@@ -220,6 +248,7 @@ def scaffold_problem(
     Raises ``FileExistsError`` if the problem already exists and ``ValueError``
     with the full error list if the generated metadata fails validation.
     """
+    spec_text = str(meta_kwargs.get("spec") or "") or _default_spec(problem_id, title)
     meta = build_meta(problem_id, title, **meta_kwargs)
     errors = validate_meta(meta)
     if errors:
@@ -247,6 +276,7 @@ def scaffold_problem(
         prob_dir.mkdir(parents=True)
 
     (prob_dir / "problem.json").write_text(json.dumps(meta, indent=2) + "\n")
+    (prob_dir / "README.md").write_text(spec_text if spec_text.endswith("\n") else spec_text + "\n")
     return prob_dir
 
 

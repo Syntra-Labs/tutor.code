@@ -94,6 +94,8 @@ violations contains msg if {
     some file in input.all_files
     endswith(file, ".md")
     not is_root_manifest(file)
+    not is_problem_spec_doc(file)
+    not is_guide_doc(file)
     target := categorize_markdown_migration(file)
     msg := sprintf("[ARCH-001 Markdown Prohibition]: Passive file '%v' is forbidden. Migration target: %v.", [file, target])
 }
@@ -101,12 +103,32 @@ violations contains msg if {
 is_root_manifest(file) if file == "README.md"
 is_root_manifest(file) if file == "./README.md"
 
+# Problem statements are prose and live beside problem.json (typed fields only):
+# problems/<id>/README.md or problems/<id>/spec.md are permitted, not violations.
+is_problem_spec_doc(file) if {
+    parts := split(file, "/")
+    count(parts) == 3
+    parts[0] == "problems"
+    parts[2] == "README.md"
+}
+is_problem_spec_doc(file) if {
+    parts := split(file, "/")
+    count(parts) == 3
+    parts[0] == "problems"
+    parts[2] == "spec.md"
+}
+
+# Curated authoring guide (mirrors GUIDE_DOCS in tutor/policy.py): an
+# example-first, executable-checked how-to, not passive documentation.
+is_guide_doc(file) if file == "docs/creating-and-managing-problems.md"
+is_guide_doc(file) if file == "./docs/creating-and-managing-problems.md"
+
 # Classifies existing legacy markdown files into their assigned migration destinations
 categorize_markdown_migration(file) := "Convert to structured policy or GitHub Project Milestone" if {
     file == "./ROADMAP_MATH_AND_ML.md"
 } else := "Convert to GitHub Architecture Issue" if {
     file == "./docs/PROBLEM_MANAGEMENT_SCALING_AUDIT.md"
-} else := "Embed 'spec' text directly inside problem.json ('description' schema field)" if {
+} else := "Keep prose in README.md/spec.md beside problem.json (typed fields only in JSON)" if {
     contains(file, "/problems/")
 } else := "Convert to minimal repo manifest or GitHub About description" if {
     file == "./README.md"

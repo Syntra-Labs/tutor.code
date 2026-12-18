@@ -18,7 +18,7 @@ from tutor.scoreboard import (
     merge_scoreboard_entries,
     verify_pr_isolation,
 )
-from tutor.state import get_config, get_progress, update_config
+from tutor.state import get_config, get_progress, load_problem_spec, update_config
 from tutor.sync import SyncManager
 from tutor.workspace import WorkspaceManager
 
@@ -48,6 +48,72 @@ def resolve_editor():
     )
 
 
+def _truncate(text, max_len):
+    """Shorten *text* to at most *max_len* chars, ending with '...' if cut."""
+    text = str(text or "")
+    if len(text) <= max_len:
+        return text
+    if max_len <= 3:
+        return "." * max_len
+    return text[: max_len - 3].rstrip() + "..."
+
+
+def _taskwarrior_cmd(args):
+    try:
+        return subprocess.run(
+            ["task", "rc.confirm=off", *args],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except Exception:
+        return None
+
+
+def _problem_tag(problem):
+    raw = str(problem.get("id", "problem")).split("-")[0] or "problem"
+    # Team Tortoise ids (ttNNN) already carry their prefix; tag them as-is.
+    if raw.startswith("tt") and raw[2:].isdigit():
+        return raw
+    return "kata-" + raw
+
+
+def _taskwarrior_tasks(tag, extra_filter=None):
+    args = [f"+{tag}"] + (extra_filter or []) + ["export"]
+    proc = _taskwarrior_cmd(args)
+    if proc is None or proc.returncode != 0:
+        return []
+    try:
+        data = json.loads(proc.stdout or "[]")
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def _taskwarrior_ensure_task(problem):
+    """Create a taskwarrior task when the learner commits to a problem (`tutor pick`)."""
+    if not get_config().get("taskwarrior", True):
+        return
+    tag = _problem_tag(problem)
+    if _taskwarrior_tasks(tag) or _taskwarrior_tasks(tag, ["status:completed"]):
+        return
+    title = problem.get("title") or problem.get("id", "problem")
+    _taskwarrior_cmd(
+        ["add", f"tutor: {title} ({problem.get('id', '')})", "+tutor", f"+{tag}"]
+    )
+
+
+def _taskwarrior_mark_done(problem):
+    """Complete the matching taskwarrior task(s) once the harness passes."""
+    if not get_config().get("taskwarrior", True):
+        return
+    tag = _problem_tag(problem)
+    for task in _taskwarrior_tasks(tag, ["status:pending"]):
+        uuid = task.get("uuid")
+        if uuid:
+            _taskwarrior_cmd([uuid, "done"])
+
+
 def cmd_list(args):
     catalog = ProblemCatalog()
     problems = catalog.list_problems()
@@ -66,10 +132,18 @@ def cmd_list(args):
     if getattr(args, "unlocked", False):
         problems = [p for p in problems if p.get("unlocked", True)]
 
+    # Titles are truncated (with "...") so the table keeps a fixed width;
+    # `tutor <problem_id>` shows the full title/spec for any problem.
+    # Visible prefix before TITLE: status(10) + id(32) + diff(8) + deps(16)
+    # plus 4 separating spaces = 70 columns.
+    term_width = shutil.get_terminal_size(fallback=(108, 24)).columns
+    title_budget = max(12, min(48, term_width - 70))
+    line_width = 70 + title_budget
+
     print(f"\n{BOLD}{CYAN}=== SYNTRA TUTOR — ATOMIC PROBLEM CATALOG ({len(problems)} problems) ==={RESET}\n")
     header = f"{'STATUS':<12} {'ID':<32} {'DIFF':<8} {'PREREQS':<16} {'TITLE'}"
     print(f"{BOLD}{header}{RESET}")
-    print("-" * 108)
+    print("-" * line_width)
 
     current_track = None
     for p in problems:
@@ -92,18 +166,72 @@ def cmd_list(args):
         diff_color = GREEN if diff == "Easy" else (YELLOW if diff == "Medium" else RED)
         deps = p.get("depends_on", [])
         dep_short = ",".join(d.split("-")[0] for d in deps) if deps else "—"
-        title = p.get("title", pid)
+        title = _truncate(p.get("title", pid), title_budget)
 
-        print(f"{status} {BOLD}{pid:<32}{RESET} {diff_color}{diff:<8}{RESET} {DIM}{dep_short:<16}{RESET} {title}")
+        print(f"{status} {BOLD}{_truncate(pid, 32):<32}{RESET} {diff_color}{diff:<8}{RESET} {DIM}{dep_short:<16}{RESET} {title}")
 
-    print("\n" + "-" * 108)
+    print("\n" + "-" * line_width)
     solved_cnt = sum(1 for p in problems if p.get("solved", False))
     unlocked_cnt = sum(1 for p in problems if p.get("unlocked", True) and not p.get("solved", False))
     print(
         f"{GREEN}✓ {solved_cnt} Solved{RESET}  |  {CYAN}○ {unlocked_cnt} Ready to Pick{RESET}  |  "
-        f"{DIM}Use 'tutor pick <id>', 'tutor test <id>', 'tutor dag', or 'tutor scoreboard'{RESET}\n"
+        f"{DIM}Full title/spec: 'tutor <id>'  |  Work: 'tutor pick <id>' / 'tutor test <id>'  |  'tutor dag' / 'tutor scoreboard'{RESET}\n"
     )
     return 0
+
+
+def _show_problem(problem_id):
+    """Full (untruncated) details for one problem: `tutor <problem_id>`."""
+    problem = ProblemCatalog().get_problem(str(problem_id))
+    if not problem:
+        print(f"{RED}Error: Problem '{problem_id}' not found. Run 'tutor list' to see available problems.{RESET}")
+        return 1
+
+    pid = problem.get("id", "")
+    if problem.get("solved"):
+        status = f"{GREEN}✓ SOLVED{RESET}"
+    elif problem.get("unlocked", True):
+        status = f"{CYAN}○ READY{RESET}"
+    else:
+        status = f"{DIM}🔒 LOCKED{RESET}"
+
+    print(f"\n{BOLD}{CYAN}{problem.get('title', pid)}{RESET}")
+    print(f"{BOLD}{pid}{RESET}  {status}")
+    print(f"  Difficulty : {problem.get('difficulty', 'Medium')}")
+    print(f"  Track      : {problem.get('track', problem.get('category', 'Systems'))}")
+    deps = problem.get("depends_on") or []
+    print(f"  Prereqs    : {', '.join(deps) if deps else '— (none)'}")
+    if problem.get("missing_deps"):
+        print(f"{YELLOW}  Missing prereqs (not yet solved): {', '.join(problem['missing_deps'])}{RESET}")
+    tags = problem.get("tags") or []
+    if tags:
+        print(f"  Tags       : {', '.join(tags)}")
+    langs = problem.get("languages") or []
+    if langs:
+        print(f"  Languages  : {', '.join(langs)}")
+    progress = problem.get("progress") or {}
+    for lang, det in progress.items():
+        if isinstance(det, dict) and det.get("status") == "solved":
+            print(
+                f"{GREEN}  Solved ({lang}):{RESET} runtime {det.get('runtime_ms', '?')}ms, "
+                f"cycles/op {det.get('cycles_per_op', '?')}, {det.get('code_bytes', '?')} bytes"
+            )
+
+    spec = (problem.get("spec") or "").strip()
+    if not spec:
+        readme = Path(problem.get("dir", "")) / "README.md"
+        if readme.exists():
+            spec = readme.read_text(encoding="utf-8", errors="ignore").strip()
+    if spec:
+        print(f"\n{BOLD}Spec:{RESET}\n{spec}")
+
+    print(f"\nWork on it:  {BOLD}tutor pick {pid}{RESET}   Test it:  {BOLD}tutor test {pid}{RESET}\n")
+    return 0
+
+
+def cmd_show(args):
+    """Show full details for a problem (`tutor show <id>` == `tutor <id>`)."""
+    return _show_problem(getattr(args, "problem_id", "") or "")
 
 
 def cmd_dag(args):
@@ -138,8 +266,64 @@ def cmd_dag(args):
         dep_str = f"requires [{', '.join(deps)}]" if deps else "root primitive"
         unlock_str = f" ──► unlocks [{', '.join(unlocks)}]" if unlocks else ""
 
-        print(f"  {icon} {BOLD}[{num}]{RESET} {p.get('title', pid):<48} {DIM}({dep_str}{unlock_str}){RESET}")
+        print(f"  {icon} {BOLD}[{num}]{RESET} {_truncate(p.get('title', pid), 48):<48} {DIM}({dep_str}{unlock_str}){RESET}")
     print()
+    return 0
+
+
+def cmd_learning_next(args):
+    path = get_config().get("learning_path", [])
+    problems = ProblemCatalog().list_problems()
+    by_id = {p["id"]: p for p in problems}
+    chosen = next((by_id[pid] for pid in path if pid in by_id and not by_id[pid].get("solved")), None)
+    if chosen is None:
+        candidates = [p for p in problems if not p.get("solved")]
+        if not candidates:
+            print(f"{GREEN}✓ All available problems are solved.{RESET}")
+            return 0
+        difficulty = {"Easy": 0, "Medium": 1, "Hard": 2}
+        chosen = min(candidates, key=lambda p: (
+            len(p.get("missing_deps", [])),
+            difficulty.get(p.get("difficulty"), 1),
+            p.get("id", ""),
+        ))
+    print(f"{BOLD}{CYAN}Suggested next problem:{RESET} {chosen['id']} — {chosen.get('title', '')}")
+    if chosen.get("missing_deps"):
+        print(f"{YELLOW}Advisory prerequisite gaps: {', '.join(chosen['missing_deps'])}{RESET}")
+    print(f"Open it with: tutor pick {chosen['id']}")
+    return 0
+
+
+def cmd_learning_path(args):
+    config = get_config()
+    path = list(config.get("learning_path", []))
+    problems = ProblemCatalog().list_problems()
+    by_id = {p["id"]: p for p in problems}
+    if args.set_ids is not None:
+        unknown = [pid for pid in args.set_ids if pid not in by_id]
+        if unknown:
+            print(f"{RED}Unknown problem ID(s): {', '.join(unknown)}{RESET}")
+            return 1
+        path = list(dict.fromkeys(args.set_ids))
+    elif args.add_id:
+        if args.add_id not in by_id:
+            print(f"{RED}Unknown problem ID: {args.add_id}{RESET}")
+            return 1
+        if args.add_id not in path:
+            path.append(args.add_id)
+    elif args.remove_id:
+        path = [pid for pid in path if pid != args.remove_id]
+    if args.set_ids is not None or args.add_id or args.remove_id:
+        update_config({"learning_path": path})
+    if not path:
+        print("Your learning path is empty. Set one with: tutor path --set ID ID ...")
+        return 0
+    print(f"{BOLD}{CYAN}Your learning path{RESET}")
+    for index, pid in enumerate(path, 1):
+        problem = by_id[pid]
+        status = f"{GREEN}✓ solved{RESET}" if problem.get("solved") else f"{CYAN}○ pending{RESET}"
+        print(f"{index:>2}. {status}  {pid} — {problem.get('title', '')}")
+    print("\n`tutor next` recommends the first unsolved item in this path.")
     return 0
 
 
@@ -150,20 +334,19 @@ def cmd_pick(args):
         print(f"{RED}Error: Problem '{args.problem_id}' not found. Run 'tutor list' to see available problems.{RESET}")
         return 1
 
-    if not problem.get("unlocked", True) and not getattr(args, "force", False):
-        missing = ", ".join(problem.get("missing_deps", []))
+    # Prerequisites guide sequencing; they never block learner access.
+    if problem.get("missing_deps"):
         print(
-            f"\n{YELLOW}⚠ Prerequisite Check:{RESET} {BOLD}{problem['id']}{RESET} builds on unsolved prerequisite(s): "
-            f"{BOLD}{missing}{RESET}\n"
-            f"  Solve those first to unlock this node naturally, or pass {CYAN}--force{RESET} to scaffold anyway.\n"
+            f"\n{YELLOW}Prerequisite note:{RESET} this problem references "
+            f"{', '.join(problem['missing_deps'])}. Review them first or continue.\n"
         )
-        return 1
 
     config = get_config()
     lang = args.lang or (problem.get("languages") or [config.get("default_lang", "cpp")])[0]
 
     workspace = WorkspaceManager()
     solution_path, readme_path = workspace.scaffold(problem, lang=lang)
+    _taskwarrior_ensure_task(problem)
 
     print(f"\n{GREEN}✓ Prepared workspace for {BOLD}{problem.get('title', problem['id'])}{RESET}")
     if problem.get("depends_on"):
@@ -238,6 +421,7 @@ def cmd_test(args):
                 print(f"    • Expected Output: {GREEN}{exp}{RESET}")
 
     if success:
+        _taskwarrior_mark_done(problem)
         vec = metrics.get("scoreboard") or [100.0, 0.0, 0]
         print(f"\n{GREEN}{BOLD}✓ ALL TESTS PASSED!{RESET} ({runtime_ms:.2f}ms)")
         print(
@@ -507,6 +691,78 @@ def cmd_ci_merge_scoreboard(args):
 
 
 
+def cmd_sets(args):
+    """Problem sets via git/plugin directory: list/add(clone)/pull/remove/archive/unarchive."""
+    from tutor.sets import add_set, archive_set, list_sets, pull_sets, remove_set, unarchive_set
+
+    action = getattr(args, "sets_action", None) or "list"
+    target = getattr(args, "target", None)
+
+    if action == "list":
+        sets = list_sets()
+        print(f"\n{BOLD}Problem sets ({len(sets)}):{RESET}")
+        print(f"{'SET':<16} {'STATE':<10} {'PROBLEMS':<9} PATH")
+        print("-" * 72)
+        for s in sets:
+            if s.get("archived"):
+                word, colour = "archived", YELLOW
+            elif s["enabled"]:
+                word, colour = "enabled", GREEN
+            else:
+                word, colour = "disabled", DIM
+            suffix = "  (git)" if s.get("git") else ""
+            print(f"{s['name']:<16} {colour}{word:<10}{RESET} {s['problems']:<9} {s['path']}{suffix}")
+        print()
+        return 0
+
+    if not target and action != "pull":
+        print(f"{RED}Error: `tutor sets {action}` needs a set name or path.{RESET}")
+        return 1
+
+    try:
+        if action == "add":
+            entry = add_set(target, getattr(args, "name", None))
+            print(f"{GREEN}✓ Installed problem set '{entry['name']}' ({entry['problems']} problems) at {entry['path']}.{RESET}")
+            if entry["problems"] == 0:
+                print(f"{YELLOW}Warning: no problems found (expected <id>/problem.json or problems/<id>/problem.json).{RESET}")
+            print(f"{DIM}Update it any time with `tutor sets pull {entry['name']}`.{RESET}\n")
+        elif action == "pull":
+            results = pull_sets(target)
+            if not results:
+                print(f"{DIM}No installed problem sets to pull (install one with `tutor sets add <git-url>`).{RESET}\n")
+                return 0
+            failed = False
+            for r in results:
+                if r["skipped"]:
+                    print(f"{DIM}↷ {r['name']}: skipped ({r['message']}){RESET}")
+                elif r["ok"]:
+                    print(f"{GREEN}✓ {r['name']}: {r['message']}{RESET}")
+                else:
+                    failed = True
+                    print(f"{RED}✗ {r['name']}: {r['message']}{RESET}")
+            print()
+            return 1 if failed else 0
+        elif action == "remove":
+            entry = remove_set(target)
+            print(f"{GREEN}✓ Removed problem set '{entry['name']}' (cloned directory deleted; re-clone with `tutor sets add` to restore).{RESET}\n")
+        elif action == "archive":
+            entry = archive_set(target)
+            if entry.get("kind") == "system":
+                print(f"{GREEN}✓ Archived system set '{entry['name']}' ({entry['problems']} problems hidden; files stay in place at {entry['path']}).{RESET}")
+            else:
+                print(f"{GREEN}✓ Archived problem set '{entry['name']}' ({entry['problems']} problems) -> {entry['path']}{RESET}")
+            print(f"{DIM}Hidden from `tutor list`; restore any time with `tutor sets unarchive {entry['name']}`.{RESET}\n")
+        elif action == "unarchive":
+            entry = unarchive_set(target)
+            print(f"{GREEN}✓ Unarchived problem set '{entry['name']}' ({entry['problems']} problems) -> {entry['path']} (enabled).{RESET}\n")
+        else:  # pragma: no cover - argparse restricts choices
+            return 1
+    except ValueError as exc:
+        print(f"{RED}Error: {exc}{RESET}\n")
+        return 1
+    return 0
+
+
 def cmd_pull(args):
     sync = SyncManager()
     remote = args.remote
@@ -637,8 +893,15 @@ def cmd_identity(args):
     return 0
 
 
-def _validate_targets(targets, quiet_ok: bool = False):
-    """Shared validation core for `tutor validate` and `tutor watch`.
+def _validate_targets(targets, quiet_ok: bool = False, strict: bool = False):
+    """Compiler-like check shared by `tutor validate`/`check`, `tutor watch`, `tutor new`.
+
+    Author fills the scaffolded fields; this reports every diagnostic it
+    finds (never stops at the first): *errors* for missing/incorrect fields
+    (schema violations, id/dir mismatch, unknown prerequisites, missing
+    language dirs/harness) and *warnings* for incomplete work (TODO
+    placeholders, assertion-free harness, empty tags). With ``strict``
+    (the `-Werror` analog) warnings count as errors.
 
     Returns (total_errors, checked_count).
     """
@@ -646,6 +909,7 @@ def _validate_targets(targets, quiet_ok: bool = False):
 
     known_ids = {p["id"] for p in ProblemCatalog().list_problems()}
     total_errors = 0
+    total_warnings = 0
     for prob_dir in targets:
         meta_file = prob_dir / "problem.json"
         try:
@@ -654,18 +918,60 @@ def _validate_targets(targets, quiet_ok: bool = False):
             print(f"{RED}✗ {prob_dir.name}: unreadable problem.json ({e}){RESET}")
             total_errors += 1
             continue
+
         errors = validate_meta(meta)
-        # Cross-check: depends_on must reference existing problems
-        for dep in meta.get("depends_on", []):
-            if dep not in known_ids:
+        warnings = []
+
+        spec = load_problem_spec(prob_dir, meta)
+        if not spec.strip():
+            errors.append("missing problem statement: expected README.md/spec.md beside problem.json (or legacy embedded 'spec')")
+        elif "TODO" in spec:
+            warnings.append("problem statement still contains TODO placeholder(s) — fill in README.md/spec.md")
+
+        pid = meta.get("id", "")
+        if pid and pid != prob_dir.name:
+            errors.append(f"id {pid!r} does not match directory name {prob_dir.name!r}")
+
+        # Cross-check: depends_on must reference existing, other problems
+        deps = meta.get("depends_on") if isinstance(meta.get("depends_on"), list) else []
+        for dep in deps:
+            if dep == pid:
+                errors.append("depends_on includes the problem itself")
+            elif dep not in known_ids:
                 errors.append(f"depends_on references unknown problem id {dep!r}")
+
+        for lang in meta.get("languages") or []:
+            lang_dir = prob_dir / lang
+            if not lang_dir.is_dir():
+                errors.append(f"language directory {lang!r} missing")
+            elif lang == "cpp":
+                harness = lang_dir / "harness.cpp"
+                if not harness.exists():
+                    errors.append("cpp/harness.cpp missing (locked judge)")
+                else:
+                    htext = harness.read_text(encoding="utf-8", errors="ignore")
+                    if "TODO" in htext:
+                        warnings.append("cpp/harness.cpp still contains TODO placeholder(s) — add real assertions")
+                    elif "assert(" not in htext:
+                        warnings.append("cpp/harness.cpp contains no assertions")
+
+        if not meta.get("tags"):
+            warnings.append("tags is empty (optional, but helps discovery)")
+
         if errors:
             total_errors += len(errors)
             print(f"{RED}✗ {prob_dir.name}:{RESET}")
             for err in errors:
                 print(f"    - {err}")
-        elif not quiet_ok:
+        if warnings:
+            total_warnings += len(warnings)
+            print(f"{YELLOW}⚠ {prob_dir.name}:{RESET}")
+            for warn in warnings:
+                print(f"    - {warn}")
+        if not errors and not warnings and not quiet_ok:
             print(f"{GREEN}✓ {prob_dir.name}{RESET}")
+    if strict:
+        total_errors += total_warnings
     return total_errors, len(targets)
 
 
@@ -677,31 +983,33 @@ def cmd_new(args):
         scaffold_problem,
     )
 
+    # Non-interactive scaffold (cargo-new style): `tutor new` writes the
+    # skeleton files with defaults; the author fills the fields in an
+    # editor and runs `tutor validate`/`check` like a compiler pass.
+    # No stdin prompts — scriptable, testable, works for external sets.
     raw = args.problem_id or args.slug
     if not raw:
-        print(f"{YELLOW}No problem name given — starting interactive wizard.{RESET}")
-        raw = input("  slug or id (e.g. lockfree-stack): ").strip()
-        if not raw:
-            print(f"{RED}Error: a slug or problem id is required.{RESET}")
+        print(f"{RED}Error: `tutor new` needs a slug or id, e.g. `tutor new lockfree-stack` (see `tutor new --help`).{RESET}")
+        return 2
+    title = args.title
+
+    # Target set: --dir wins, then --set (by name/path, see `tutor sets`),
+    # else the builtin problems/ tree.
+    if getattr(args, "dir", None):
+        problems_dir = Path(args.dir).expanduser()
+    elif getattr(args, "set", None):
+        from tutor.sets import resolve_set
+
+        entry = resolve_set(args.set)
+        if entry is None:
+            print(f"{RED}Error: unknown problem set {args.set!r} (see `tutor sets list`).{RESET}")
             return 1
-        title = input("  title (blank = derived from slug): ").strip() or None
-        diff_in = input("  difficulty [Easy/Medium/Hard] (default Medium): ").strip()
-        difficulty = diff_in.title() if diff_in else "Medium"
-        if difficulty not in ("Easy", "Medium", "Hard"):
-            print(f"{RED}Error: invalid difficulty {diff_in!r}.{RESET}")
-            return 1
-        category = input("  category (blank = Systems): ").strip()
-        tags_in = input("  tags (space-separated, optional): ").strip()
-        deps_in = input("  depends-on ids (space-separated, optional): ").strip()
-        args = argparse.Namespace(**{**vars(args), "difficulty": difficulty,
-                                     "category": category,
-                                     "tags": tags_in.split() if tags_in else [],
-                                     "depends_on": deps_in.split() if deps_in else []})
+        problems_dir = Path(entry["path"])
     else:
-        title = args.title
+        problems_dir = PROBLEMS_DIR
 
     try:
-        problem_id = normalize_problem_id(raw)
+        problem_id = normalize_problem_id(raw, problems_dir)
     except ValueError as e:
         print(f"{RED}Error: {e}{RESET}")
         return 1
@@ -717,6 +1025,7 @@ def cmd_new(args):
             track=args.track,
             tags=args.tags,
             depends_on=args.depends_on,
+            problems_dir=problems_dir,
         )
     except (ValueError, FileExistsError) as e:
         print(f"{RED}Error: {e}{RESET}")
@@ -726,43 +1035,58 @@ def cmd_new(args):
     # and force the SQLite index to pick up the new problem right away.
     errors, _ = _validate_targets([prob_dir], quiet_ok=True)
 
-    print(f"\n{GREEN}✓ Created {BOLD}{problem_id}{RESET}  ({args.difficulty}, {errors} schema issue(s))")
-    print(f"  • {prob_dir.relative_to(REPO_ROOT)}/")
-    print(f"      problem.json           ← metadata + spec (edit me)")
+    try:
+        display_dir = str(prob_dir.relative_to(REPO_ROOT))
+    except ValueError:
+        display_dir = str(prob_dir)
+
+    print(f"\n{GREEN}✓ Created {BOLD}{problem_id}{RESET}  ({args.difficulty}, {errors} error(s) — diagnostics above)")
+    print(f"  • {display_dir}/")
+    print(f"      README.md              ← problem statement/spec (fill me in)")
+    print(f"      problem.json           ← typed metadata (fill me in)")
     print(f"      cpp/solution_stub.hpp  ← API skeleton students receive")
     print(f"      cpp/solution.hpp       ← compiles green out of the box")
     print(f"      cpp/harness.cpp        ← locked judge — add assertions")
     print(f"      cpp/Makefile           ← make test compiles & runs the harness")
     if errors:
-        print(f"\n{RED}Fix these before committing:{RESET}")
-        for err in errors:
-            print(f"    - {err}")
+        print(f"\n{RED}Fix the diagnostics above before committing.{RESET}")
         return 1
-    print(f"\n  Next: write the spec in problem.json, add harness assertions, then:")
-    print(f"        {DIM}make -C {prob_dir.relative_to(REPO_ROOT)}/cpp test   # compile+run harness{RESET}")
-    print(f"        {DIM}tutor validate {problem_id}                    # schema + DAG check{RESET}")
-    print(f"        {DIM}tutor watch                                # live re-validate on save{RESET}")
+    print(f"\n  Next: fill in the fields (README.md spec, problem.json metadata,")
+    print(f"        stub API, harness assertions), then check like a compiler:")
+    print(f"        {DIM}tutor validate {problem_id}                    # missing/incorrect-field diagnostics{RESET}")
+    print(f"        {DIM}make -C {display_dir}/cpp test   # compile+run harness{RESET}")
+    print(f"        {DIM}tutor watch --dir {display_dir}        # re-check on every save{RESET}")
+    if getattr(args, "editor", False):
+        editor = resolve_editor()
+        print(f"\n{DIM}Opening {editor} {prob_dir / 'README.md'}...{RESET}\n")
+        subprocess.call([*shlex.split(editor), str(prob_dir / "README.md")])
     return 0
 
 
 def cmd_validate(args):
-    """Validate problem.json files against the canonical schema (issue #36)."""
+    """Check problem fields like a compiler pass (issue #36): `tutor validate`/`check`."""
     from tutor.template import PROBLEMS_DIR
 
     if args.problem_id:
-        catalog = ProblemCatalog()
-        problem = catalog.get_problem(args.problem_id)
-        if not problem:
-            print(f"{RED}Error: Problem '{args.problem_id}' not found.{RESET}")
-            return 1
-        targets = [Path(problem["dir"])]
+        direct = Path(args.problem_id).expanduser()
+        if direct.is_dir() and (direct / "problem.json").exists():
+            targets = [direct]
+        else:
+            catalog = ProblemCatalog()
+            problem = catalog.get_problem(args.problem_id)
+            if not problem:
+                print(f"{RED}Error: Problem '{args.problem_id}' not found.{RESET}")
+                return 1
+            targets = [Path(problem["dir"])]
     else:
-        targets = sorted(
-            d for d in PROBLEMS_DIR.iterdir()
-            if d.is_dir() and (d / "problem.json").exists()
-        )
+        targets = sorted(Path(p["dir"]) for p in ProblemCatalog().list_problems())
+        if not targets:
+            targets = sorted(
+                d for d in PROBLEMS_DIR.iterdir()
+                if d.is_dir() and (d / "problem.json").exists()
+            )
 
-    total_errors, count = _validate_targets(targets)
+    total_errors, count = _validate_targets(targets, strict=bool(getattr(args, "strict", False)))
     if total_errors:
         print(f"\n{RED}{total_errors} validation error(s) across {count} problem(s).{RESET}")
         return 1
@@ -835,6 +1159,8 @@ def _print_learner_help(topic=None):
   tutor status                 progress
   tutor pull                   refresh problem sets
   tutor dag                    prerequisite tree
+  tutor next                    suggest next problem
+  tutor path                    view/edit learning path
   tutor identity               handle / preferences
 
 {BOLD}Authoring{RESET}
@@ -860,6 +1186,15 @@ def main(argv=None):
     raw = list(argv) if argv is not None else sys.argv[1:]
     if raw and raw[0] in ("help", "h"):
         return _print_learner_help(raw[1] if len(raw) > 1 else None)
+
+    # Bare `tutor <problem_id>` shows full problem details (list truncates titles).
+    _KNOWN_COMMANDS = {
+        "help", "h", "list", "ls", "dag", "tree", "next", "path", "pick", "test",
+        "submit", "scoreboard", "board", "pull", "sync", "status", "identity",
+        "id", "profile", "new", "create", "validate", "check", "watch", "sets", "show",
+    }
+    if raw and raw[0] not in _KNOWN_COMMANDS and not raw[0].startswith("-"):
+        return _show_problem(raw[0])
 
     parser = argparse.ArgumentParser(
         prog="tutor",
@@ -896,10 +1231,23 @@ def main(argv=None):
     p_list.add_argument("--unlocked", action="store_true", help="Show only unlocked problems")
     p_list.set_defaults(func=cmd_list)
 
+    # show (also reachable as bare `tutor <problem_id>`)
+    p_show = subparsers.add_parser("show", help="Show full details (untruncated title/spec) for a problem")
+    p_show.add_argument("problem_id", help="Problem id or shorthand, e.g. 'tt023' or '023'")
+    p_show.set_defaults(func=cmd_show)
+
     # dag / tree
     p_dag = subparsers.add_parser("dag", aliases=["tree"], help="Visualize the Prerequisite Skill-Tree DAG")
     p_dag.set_defaults(func=cmd_dag)
 
+    # adaptive learning path
+    p_next = subparsers.add_parser("next", help="Suggest the next problem to work on")
+    p_next.set_defaults(func=cmd_learning_next)
+    p_path = subparsers.add_parser("path", help="View and edit your personal learning path")
+    p_path.add_argument("--set", dest="set_ids", nargs="*", default=None, metavar="ID")
+    p_path.add_argument("--add", dest="add_id", metavar="ID")
+    p_path.add_argument("--remove", dest="remove_id", metavar="ID")
+    p_path.set_defaults(func=cmd_learning_path)
     # pick
     p_pick = subparsers.add_parser("pick", help="Scaffold and open a problem solution in editor")
     p_pick.add_argument("problem_id", help="Problem ID (e.g. 002, 2, or 002-hypervector-hamming)")
@@ -961,9 +1309,9 @@ def main(argv=None):
         help="Scaffold a new problem: `tutor new lockfree-stack` (id auto-numbered)",
     )
     p_new.add_argument("problem_id", nargs="?", default=None,
-                       help="Slug or full id, e.g. 'lockfree-stack' or '079-lockfree-stack'. "
-                            "Bare slugs get the next NNN prefix automatically. "
-                            "Omit entirely for an interactive wizard.")
+                       help="Slug or full id, e.g. 'lockfree-stack' or '079-lockfree-stack' or 'tt029-two-sum'. "
+                            "Bare slugs get the next prefix automatically (numbering style follows the target set). "
+                            "Required — creation is non-interactive: fill the scaffolded files, then `tutor validate`.")
     p_new.add_argument("--title", required=False, default=None, help="Human-readable problem title")
     p_new.add_argument("--slug", default=None, help="Alias for the positional slug (deprecated)")
     p_new.add_argument("--difficulty", default="Medium", choices=["Easy", "Medium", "Hard"])
@@ -971,15 +1319,20 @@ def main(argv=None):
     p_new.add_argument("--track", default="", help="Curriculum track grouping")
     p_new.add_argument("--tags", nargs="*", default=[], help="Free-form keyword tags")
     p_new.add_argument("--depends-on", nargs="*", default=[], help="Prerequisite problem ids")
+    p_new.add_argument("--set", default=None, help="Problem set to create in, by name or path (see `tutor sets list`); default: builtin")
+    p_new.add_argument("--dir", default=None, help="Problem root directory to create in (overrides --set)")
+    p_new.add_argument("--editor", action="store_true", help="Open README.md in $EDITOR after scaffolding")
     p_new.set_defaults(func=cmd_new)
 
-    # validate (issue #36: schema enforcement for existing problems)
+    # validate/check (issue #36: compiler-like diagnostics for problem fields)
     p_val = subparsers.add_parser(
-        "validate",
-        help="Validate problem.json files against the canonical schema",
+        "validate", aliases=["check"],
+        help="Check problems like a compiler: report missing/incorrect fields (alias: check)",
     )
     p_val.add_argument("problem_id", nargs="?", default=None,
-                       help="Validate a single problem (default: validate entire problems/ tree)")
+                       help="Check a single problem id or problem directory (default: all visible problems)")
+    p_val.add_argument("--strict", action="store_true",
+                       help="Treat incomplete (TODO) warnings as errors, like -Werror")
     p_val.set_defaults(func=cmd_validate)
 
     # watch (author workflow: live re-validation on save)
@@ -989,6 +1342,30 @@ def main(argv=None):
     )
     p_watch.add_argument("--dir", default=None, help="Directory to watch (default: problems/)")
     p_watch.set_defaults(func=cmd_watch)
+
+    # sets (git/plugin-directory model: clone/pull/remove/rename under problem_sets/)
+    p_sets = subparsers.add_parser(
+        "sets",
+        help="Manage problem sets (list/add=git clone/pull/remove/archive/unarchive)",
+    )
+    p_sets.add_argument(
+        "sets_action", nargs="?", default="list",
+        choices=["list", "add", "remove", "pull", "archive", "unarchive"],
+        help="Action to perform (default: list)",
+    )
+    p_sets.add_argument(
+        "target", nargs="?", default=None,
+        help="Set name (for `add`: git URL or local path; for `pull`: optional set name)",
+    )
+    p_sets.add_argument(
+        "name", nargs="?", default=None,
+        help="With `add`: installation directory name under problem_sets/ (default: derived from source)",
+    )
+    p_sets.add_argument(
+        "--delete", action="store_true",
+        help="Accepted for compatibility; `remove` always deletes the cloned directory",
+    )
+    p_sets.set_defaults(func=cmd_sets)
 
     args = parser.parse_args(argv)
     if not args.command:

@@ -34,11 +34,16 @@ class WorkspaceManager:
         # 1. Write Problem Specification
         spec_text = problem.get("spec")
         readme_src = prob_src_dir / "README.md"
+        readme_dst = target_dir / "spec.txt"
         if spec_text:
-            (target_dir / "spec.txt").write_text(spec_text, encoding="utf-8")
+            readme_dst.write_text(spec_text, encoding="utf-8")
         elif readme_src.exists():
-            readme_dst = target_dir / "spec.txt"
             shutil.copy2(readme_src, readme_dst)
+        else:
+            readme_dst.write_text(
+                f"# {problem.get('title', prob_id)}\\n\\nNo problem description is available yet.\\n",
+                encoding="utf-8",
+            )
 
         # 2. Check language implementation folder
         lang_dir = prob_src_dir / lang

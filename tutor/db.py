@@ -21,7 +21,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from tutor.state import STATE_DIR
+from tutor.state import STATE_DIR, load_problem_spec
 
 DB_PATH = STATE_DIR / "catalog.db"
 
@@ -55,7 +55,14 @@ CREATE INDEX IF NOT EXISTS idx_deps_dep            ON dependencies(dep_id);
 
 
 def _hash_problem(meta_file: Path) -> str:
-    return hashlib.sha256(meta_file.read_bytes()).hexdigest()[:16]
+    # Hash the typed JSON plus the prose file (if any) so editing README.md
+    # invalidates the index entry just like editing problem.json does.
+    data = meta_file.read_bytes()
+    for name in ("README.md", "spec.md"):
+        spec_file = meta_file.parent / name
+        if spec_file.exists():
+            data += b"\0" + spec_file.read_bytes()
+    return hashlib.sha256(data).hexdigest()[:16]
 
 
 def connect(db_path: Optional[Path] = None) -> sqlite3.Connection:
@@ -146,7 +153,7 @@ class CatalogIndex:
                 "depends_on": json.dumps(meta.get("depends_on", [])),
                 "tags": json.dumps(meta.get("tags", [])),
                 "colspec": json.dumps(meta.get("colspec", [])),
-                "spec": meta.get("spec", ""),
+                "spec": load_problem_spec(meta_file.parent, meta),
                 "content_hash": digest,
                 "indexed_at": datetime.now(timezone.utc).isoformat(),
             }
